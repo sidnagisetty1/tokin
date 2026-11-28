@@ -30,13 +30,38 @@ python examples/harbor_eval/run.py --benchmark terminal-bench-2.1 --agent pi --s
 | Option | Values |
 |---|---|
 | `--benchmark` | `terminal-bench-2.1`, `swebench-verified` |
-| `--agent` | `mini-swe-agent`, `pi`, `opencode`, `codex` |
+| `--agent` | `mini-swe-agent`, `pi`, `opencode`, `codex`, `hermes` |
 | `--samples` | samples per task, pass@k up to it |
 
 `--help` lists the rest. Running the same command again resumes.
 
 Codex compacts its history at 90% of the context it is told, 262,144 tokens by default; against an engine serving
 another, pass it: `--agent-kwargs '{"context_window": 65536}'`.
+
+Hermes uses the official [NousResearch Hermes Agent](https://github.com/NousResearch/hermes-agent) CLI at
+[v0.23.5](https://github.com/NousResearch/hermes-agent/releases/tag/v0.23.5), pinned to commit
+`a428f5344f777ccafe389c79d5b09384abef1437`, with CPython 3.14.9 and its frozen core dependency lock. The archive
+contains the source checkout and bundled assets; no installer or package downloads run in the sandbox.
+Checked source patches record real API usage for the extra summary requested when Hermes's turn budget runs out,
+and for truncated responses that exit its normal accounting stage. Upstream omits these responses from its
+session totals. The patches use upstream usage accounting; generation and recovery logic are unchanged.
+`--agent hermes` selects its `terminal,file` toolsets and the local terminal backend, with a 1200-second command
+timeout. Memory and filesystem checkpoints are disabled. Its official agent loop handles tools and conversation
+history; tokin's separate `hermes` tool-call parser describes model output, not this harness.
+The model capability override omits `reasoning_effort`, which tokin's Chat Completions interface does not accept,
+on ordinary requests. After truncated reasoning, upstream may retry once after tokin rejects that field;
+the session retains every sampled turn, including any history branches the harness creates.
+
+The custom provider explicitly targets the trial's `OPENAI_API_BASE` through Chat Completions, using its
+`OPENAI_API_KEY`; host provider credentials are unnecessary. Set `--agent-kwargs '{"max_turns": 100}'` to cap turns,
+or `'{"toolsets": "terminal,file,skills"}'` to select other upstream toolsets. Additional toolsets may require
+dependencies or external services outside this archive. Harbor saves `hermes.txt`, the native
+`hermes-session.jsonl`, and its converted `trajectory.json` alongside the token session.
+Harbor-supplied MCP servers, skill directories, and native config are refused; use the supported agent kwargs.
+
+Hermes requires at least 64,000 context tokens. Its configured window is 262,144 by default; pass the actual
+engine window with `--agent-kwargs '{"context_window": 65536}'` when it differs. Smaller windows are refused,
+matching the upstream agent's constraint.
 
 ## How it works
 
