@@ -27,10 +27,12 @@ that window. A different task can be passed as a positional argument; the availa
 with at most five agent turns.
 
 `--base-url` selects the tokin server, defaulting to `http://localhost:8000`. Each run opens its own session and saves
-it to `stirrup-session.safetensors`, or `--output`, before deleting it from the server. Failed agent runs also save
-their recorded turns and propagate the error. If downloading or writing fails, the session is kept on the server
-and the error gives its recovery URL. Read a saved file with `Session.unpack(path.read_bytes())`;
-`session.rollouts` exposes each leaf's `token_ids`, `loss_mask` and `logprobs`.
+it to `stirrup-session.safetensors`, or `--output`, before deleting it from the server. An existing output is replaced
+atomically after the new file is written. Failed agent runs also save their recorded turns and propagate the error.
+The session URL is printed when it opens, so an interrupted collection can be recovered. If downloading or writing
+fails, the session is kept on the server and the error gives its recovery URL.
+Read a saved file with `Session.unpack(path.read_bytes())`; `session.rollouts` exposes each leaf's `token_ids`,
+`loss_mask` and `logprobs`.
 
 ## Validation
 
@@ -42,10 +44,11 @@ and agent. Run them from the repository root in the example environment:
 SGLANG_URL=http://localhost:30000 /tmp/tokin-stirrup/bin/python -m pytest tests/integration/test_stirrup.py -m integration -q
 ```
 
-They use Qwen3-0.6B, thinking on and off, and verify the engine's echoed input IDs and sampled output IDs against the
-collected session. They cover continuation, branching, direct and automatic compaction, concurrent subagents, and
-saving failed runs. Engine, download-validation and deletion failures are injected; the turn-limit cleanup case
-uses a zero-turn budget. Automatic compaction uses a low threshold and a completion tool that requests another turn.
+They use Qwen3-0.6B, thinking on and off, and verify the engine's echoed input IDs, sampled output IDs, and per-token
+logprobs against the collected session. They cover continuation, branching, direct and automatic compaction,
+concurrent subagents, parent continuation, and saving failed runs. Engine, download-validation, partial-write and
+deletion failures are injected; the turn-limit cleanup case uses a zero-turn budget.
+Automatic compaction uses a low threshold and a completion tool that requests another turn.
 Length-cut and disk-write failures use real generated tokens.
 
 This example uses `ChatCompletionsClient`. Stirrup's Responses client uses stored response IDs for continuation,

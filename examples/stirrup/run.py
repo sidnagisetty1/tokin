@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx2
 from pydantic import BaseModel
@@ -33,6 +34,7 @@ async def main() -> None:
     async with httpx2.AsyncClient(base_url=args.base_url) as http:
         sid = await Session.open(http, {"return_logprobs": True})
         try:
+            print(f"Session: {args.base_url.rstrip('/')}/sessions/{sid}", flush=True)
             client = ChatCompletionsClient(
                 model=args.model,
                 max_tokens=args.max_tokens,
@@ -54,7 +56,11 @@ async def main() -> None:
             try:
                 payload = (await http.get(url)).raise_for_status().content
                 session = Session.unpack(payload)
-                args.output.write_bytes(payload)
+                with TemporaryDirectory(dir=args.output.parent, prefix=".tokin-") as directory:
+                    staged = Path(directory) / args.output.name
+                    staged.touch(mode=0o600)
+                    staged.write_bytes(payload)
+                    staged.replace(args.output)
             except Exception as exc:
                 raise RuntimeError(
                     f"Could not save session {sid}; no deletion was requested. "

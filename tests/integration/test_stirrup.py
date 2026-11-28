@@ -41,7 +41,11 @@ async def live(request, tmp_path, monkeypatch):
         answer = await native(method, path, payload, headers)
         if path == "/generate":
             assert answer["prompt_token_ids"] == payload["input_ids"]
-            trace.append((headers["X-SMG-Routing-Key"], payload["input_ids"], answer["output_ids"]))
+            logprobs = answer["meta_info"]["output_token_logprobs"]
+            assert [token for _, token, _ in logprobs] == answer["output_ids"]
+            values = np.array([value for value, _, _ in logprobs], dtype=np.float32)
+            assert np.isfinite(values).all()
+            trace.append((headers["X-SMG-Routing-Key"], payload["input_ids"], answer["output_ids"], values.tolist()))
         return answer
 
     engine.request = checked
@@ -76,14 +80,21 @@ async def live(request, tmp_path, monkeypatch):
 
             def verify(session):
                 expected = Counter(
-                    (tuple(session.rollout(t.parent).token_ids + t.prompt.token_ids), tuple(t.generation.token_ids))
+                    (
+                        tuple(session.rollout(t.parent).token_ids + t.prompt.token_ids),
+                        tuple(t.generation.token_ids),
+                        tuple(np.array(t.generation.logprobs, dtype=np.float32)),
+                    )
                     for t in session.turns
                 )
-                assert expected == Counter((tuple(ids), tuple(out)) for key, ids, out in trace if key == session.id)
+                assert expected == Counter(
+                    (tuple(ids), tuple(out), tuple(values)) for key, ids, out, values in trace if key == session.id
+                )
                 restored = Session.unpack(session.pack())
                 for before, after in zip(session.rollouts, restored.rollouts, strict=True):
                     assert before.token_ids == after.token_ids and before.loss_mask == after.loss_mask
                     assert len(before.token_ids) == len(before.loss_mask) == len(before.logprobs)
+                    assert sum(before.loss_mask) == sum(len(t.generation) for t in before.turns)
                     assert np.allclose(before.logprobs, after.logprobs)
 
             async def collect(sid):
@@ -123,10 +134,12 @@ async def test_stirrup_continues_and_branches(live):
     assert joined_text(first.blocks)
     if live.thinking:
         assert reasoning_blocks(first.blocks)
-    for text in ("What is 2 plus 2? Be brief.", "What is 3 plus 3? Be brief."):
-        await client.generate([initial, first, UserMessage(content=text)], {})
+    again = UserMessage(content="What is 2 plus 2? Be brief.")
+    second = await client.generate([initial, first, again], {})
+    await client.generate([initial, first, UserMessage(content="What is 3 plus 3? Be brief.")], {})
+    await client.generate([initial, first, again, second, UserMessage(content="What is 4 plus 4? Be brief.")], {})
     session = await live.collect(sid)
-    assert [t.parent for t in session.turns] == [None, 0, 0]
+    assert [t.parent for t in session.turns] == [None, 0, 0, 1]
 
 
 async def test_stirrup_compaction_starts_a_new_root(live):
@@ -167,6 +180,54 @@ async def test_stirrup_parallel_subagents_keep_their_roots(live):
     session = await live.collect(sid)
     assert sum(t.parent is None for t in session.turns) == 2
     assert len(session.rollouts) == 2
+
+
+async def test_stirrup_parent_continues_after_subagent(live):
+    from stirrup import Agent, ToolResult
+    from stirrup.tools.finish import SIMPLE_FINISH_TOOL
+
+    sid = await Session.open(live.http, {"temperature": 0.0, "return_logprobs": True})
+    client = live.client(sid)
+    worker = Agent(client=client, name="worker", tools=[], max_turns=3).to_tool()
+    execute, results = worker.executor, []
+
+    async def tracked_worker(params):
+        result = await execute(params)
+        results.append(result)
+        return result
+
+    async def keep_running(params):
+        return ToolResult(content="Report the worker result in another turn.", success=False)
+
+    worker.executor = tracked_worker
+    parent = Agent(
+        client=client,
+        name="parent",
+        tools=[worker],
+        max_turns=3,
+        finish_tool=SIMPLE_FINISH_TOOL.model_copy(update={"executor": keep_running}),
+    )
+    await parent.run(
+        "Call worker with task 'Call finish with reason ready and paths=[]' and input_files=[]. Report its result."
+    )
+    assert results
+    assert all(r.success and r.metadata.message_history and "<finished>True</finished>" in r.content for r in results)
+    session = await live.collect(sid)
+    child_roots = [i for i, turn in enumerate(session.turns) if i and turn.parent is None]
+    assert child_roots
+    worker_calls = {
+        (i, call["id"])
+        for i, turn in enumerate(session.turns)
+        if session.rollout(i).turns[0].id == session.turns[0].id
+        for call in turn.messages[-1].get("tool_calls", [])
+        if call["function"]["name"] == "worker"
+    }
+    assert any(
+        i > child_roots[0] and (turn.parent, message["tool_call_id"]) in worker_calls
+        for i, turn in enumerate(session.turns)
+        for message in turn.messages
+        if message["role"] == "tool"
+    )
 
 
 async def test_stirrup_images_are_refused_by_the_text_model(live):
@@ -265,6 +326,8 @@ async def test_example_saves_recorded_runs(live, example, monkeypatch, failure):
     from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 
     module, output, argv = example
+    if failure is None:
+        output.write_bytes(Session(id="previous-output").pack())
     error = None
     if failure == "length":
         argv.extend(["--max-tokens", "1"])
@@ -309,6 +372,7 @@ async def test_example_saves_recorded_runs(live, example, monkeypatch, failure):
     elif failure == "turn-limit":
         assert not session.turns
     else:
+        assert session.id != "previous-output"
         assert any(call["function"]["name"] == "finish" for call in session.turns[-1].messages[-1]["tool_calls"])
         assert "5" in module.add_results
 
@@ -327,6 +391,52 @@ async def test_example_retains_session_when_saving_fails(live, example, tmp_path
     assert isinstance(error.value.__cause__.__context__, OutputTokenLimitError)
     session = await live.collect(sid)
     assert session.turns[-1].generation.finish_reason is FinishReason.LENGTH
+
+
+async def test_example_preserves_previous_output_on_partial_write(live, example, monkeypatch):
+    import errno
+
+    module, output, _ = example
+    previous = Session(id="previous-output").pack()
+    output.write_bytes(previous)
+
+    def disk_full(path, payload):
+        with path.open("wb") as stream:
+            stream.write(payload[:32])
+        raise OSError(errno.ENOSPC, "injected disk full after a partial write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", disk_full)
+        with pytest.raises(RuntimeError, match="no deletion was requested"):
+            await module.main()
+    assert output.read_bytes() == previous
+    (sid,) = live.server.sessions
+    session = await live.collect(sid)
+    assert session.turns
+
+
+async def test_example_reports_session_when_collection_is_cancelled(live, example, monkeypatch, capsys):
+    module, output, _ = example
+    collecting = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        collecting.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx2.AsyncClient, "get", stalled)
+        task = asyncio.create_task(module.main())
+        try:
+            await asyncio.wait_for(collecting.wait(), 120)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    (sid,) = live.server.sessions
+    assert f"{live.url}/sessions/{sid}" in capsys.readouterr().out
+    assert not output.exists()
+    session = await live.collect(sid)
+    assert session.turns
 
 
 async def test_example_retains_session_when_download_is_invalid(live, example, monkeypatch):
