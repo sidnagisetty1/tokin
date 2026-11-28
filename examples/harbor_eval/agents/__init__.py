@@ -8,12 +8,4 @@ from .stirrup import PrebuiltStirrup
 
 PREBUILT: dict[str, Prebuilt] = {m.PREBUILT.name: m.PREBUILT for m in (mini_swe_agent, pi, opencode, codex, stirrup)}
 
-__all__ = [
-    "PREBUILT",
-    "Prebuilt",
-    "PrebuiltCodex",
-    "PrebuiltMiniSweAgent",
-    "PrebuiltOpenCode",
-    "PrebuiltPi",
-    "PrebuiltStirrup",
-]
+__all__ = ["PREBUILT", "Prebuilt", "PrebuiltCodex", "PrebuiltMiniSweAgent", "PrebuiltOpenCode", "PrebuiltPi", "PrebuiltStirrup"]  # fmt: skip
