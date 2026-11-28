@@ -8,12 +8,4 @@ from .prebuilt import Prebuilt
 
 PREBUILT: dict[str, Prebuilt] = {m.PREBUILT.name: m.PREBUILT for m in (mini_swe_agent, pi, opencode, codex, hermes)}
 
-__all__ = [
-    "PREBUILT",
-    "Prebuilt",
-    "PrebuiltCodex",
-    "PrebuiltHermes",
-    "PrebuiltMiniSweAgent",
-    "PrebuiltOpenCode",
-    "PrebuiltPi",
-]
+__all__ = ["PREBUILT", "Prebuilt", "PrebuiltCodex", "PrebuiltHermes", "PrebuiltMiniSweAgent", "PrebuiltOpenCode", "PrebuiltPi"]  # fmt: skip
