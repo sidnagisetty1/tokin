@@ -84,5 +84,6 @@ tokin collect "$URL" -o rollouts.jsonl
 
 ## Examples
 
+- [`examples/stirrup`](examples/stirrup): run the Stirrup harness through tokin and collect its sampled tokens.
 - [`examples/harbor_eval`](examples/harbor_eval): evaluate mini-swe-agent, opencode, pi or Codex through tokin on [Harbor](https://github.com/harbor-framework/harbor).
 - [`examples/pi_mimo_rl`](examples/pi_mimo_rl): train pi with slime on MiMo-V2.6-RL-oss.
