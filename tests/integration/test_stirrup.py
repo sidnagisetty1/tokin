@@ -1,126 +1,89 @@
 import asyncio
-import importlib.util
-import json
-import os
-import socket
-import sys
-from collections import Counter
-from pathlib import Path
-from types import SimpleNamespace
 
-import httpx2
-import numpy as np
 import pytest
-import uvicorn
-from transformers import AutoTokenizer
 
-from tokin import Gateway, Session, SGLangEngine
-from tokin.chat_templates.qwen25 import Qwen25ChatTemplate
+from tokin import Session
 from tokin.inference_engines import InferenceEngineError
-from tokin.rollout import FinishReason
-from tokin.server import Server
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(240)]
-EXAMPLE = Path(__file__).parents[2] / "examples" / "stirrup" / "run.py"
 
 
-@pytest.fixture
-async def live(request, tmp_path, monkeypatch):
-    from stirrup.clients.chat_completions_client import ChatCompletionsClient
+async def test_stirrup_concurrent_branches_continue_their_own_paths(live, monkeypatch):
+    from stirrup.core.models import UserMessage, joined_text
 
-    model = os.environ.get("TOKIN_TEST_MODEL", "Qwen/Qwen3-0.6B")
-    monkeypatch.chdir(tmp_path)
-    thinking = getattr(request, "param", False)
-    template = Qwen25ChatTemplate(AutoTokenizer.from_pretrained(model), enable_thinking=thinking)
-    engine = SGLangEngine(os.environ.get("SGLANG_URL", "http://localhost:30000"), retries=0)
-    native, trace, clients = engine.request, [], []
+    sid = await Session.open(live.http, {"temperature": 0.0, "return_logprobs": True})
+    client = live.client(sid)
+    initial = UserMessage(content="Say ready briefly.")
+    first = await client.generate([initial], {})
+    assert joined_text(first.blocks)
+    generate = live.gateway.engine.generate
+    ready, arrivals = asyncio.Event(), []
+    questions = [UserMessage(content=f"Reply with branch {i}.") for i in range(4)]
 
-    async def checked(method, path, payload=None, headers=None):
-        if path == "/generate":
-            payload["return_prompt_token_ids"] = True
-        answer = await native(method, path, payload, headers)
-        if path == "/generate":
-            assert answer["prompt_token_ids"] == payload["input_ids"]
-            logprobs = answer["meta_info"]["output_token_logprobs"]
-            assert [token for _, token, _ in logprobs] == answer["output_ids"]
-            values = np.array([value for value, _, _ in logprobs], dtype=np.float32)
-            assert np.isfinite(values).all()
-            trace.append((headers["X-SMG-Routing-Key"], payload["input_ids"], answer["output_ids"], values.tolist()))
-        return answer
+    async def overlap(*args, **kwargs):
+        arrivals.append(True)
+        if len(arrivals) == len(questions):
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 30)
+        return await generate(*args, **kwargs)
 
-    engine.request = checked
-    gateway = Gateway(template, engine)
-    server = Server(gateway, ready_timeout=120)
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-    runner = uvicorn.Server(uvicorn.Config(server.app, log_level="warning"))
-    task = asyncio.create_task(runner.serve(sockets=[sock]))
-    try:
-        async with asyncio.timeout(130):
-            while not runner.started:
-                if task.done():
-                    task.result()
-                    pytest.fail("the test gateway stopped before startup")
-                await asyncio.sleep(0.05)
-        async with httpx2.AsyncClient(base_url=url) as http:
+    monkeypatch.setattr(live.gateway.engine, "generate", overlap)
+    replies = await asyncio.gather(*(client.generate([initial, first, question], {}) for question in questions))
+    monkeypatch.setattr(live.gateway.engine, "generate", generate)
+    turns = live.server.sessions[sid].turns
+    assert [t.parent for t in turns] == [None, 0, 0, 0, 0]
+    expected = {
+        f"Continue branch {i} briefly.": next(
+            index
+            for index, turn in enumerate(turns)
+            if turn.parent == 0 and turn.messages[0]["content"] == [{"type": "text", "text": question.content}]
+        )
+        for i, question in enumerate(questions)
+    }
+    await asyncio.gather(
+        *(
+            client.generate([initial, first, question, reply, UserMessage(content=text)], {})
+            for question, reply, text in zip(questions, replies, expected, strict=True)
+        )
+    )
+    session = await live.collect(sid)
+    assert len(session.turns) == 9
+    for turn in session.turns[5:]:
+        text = turn.messages[0]["content"][0]["text"]
+        assert turn.parent == expected[text]
 
-            def client(sid):
-                result = ChatCompletionsClient(
-                    model=model,
-                    base_url=f"{url}/sessions/{sid}/v1",
-                    api_key="tokin",
-                    max_tokens=512,
-                    context_window_tokens=4096,
-                    max_retries=0,
-                    timeout=120,
-                )
-                clients.append(result)
-                return result
 
-            def verify(session):
-                expected = Counter(
-                    (
-                        tuple(session.rollout(t.parent).token_ids + t.prompt.token_ids),
-                        tuple(t.generation.token_ids),
-                        tuple(np.array(t.generation.logprobs, dtype=np.float32)),
-                    )
-                    for t in session.turns
-                )
-                assert expected == Counter(
-                    (tuple(ids), tuple(out), tuple(values)) for key, ids, out, values in trace if key == session.id
-                )
-                restored = Session.unpack(session.pack())
-                for before, after in zip(session.rollouts, restored.rollouts, strict=True):
-                    assert before.token_ids == after.token_ids and before.loss_mask == after.loss_mask
-                    assert len(before.token_ids) == len(before.loss_mask) == len(before.logprobs)
-                    assert sum(before.loss_mask) == sum(len(t.generation) for t in before.turns)
-                    assert np.allclose(before.logprobs, after.logprobs)
+@pytest.mark.parametrize("failures", [1, 2, 3], ids=["first-retry", "second-retry", "exhausted"])
+async def test_stirrup_sdk_retry_preserves_the_parent(live, monkeypatch, failures):
+    from openai import InternalServerError
+    from stirrup.core.models import UserMessage, joined_text
 
-            async def collect(sid):
-                session = await Session.collect(http, sid)
-                (tmp_path / f"{sid}.safetensors").write_bytes(session.pack())
-                verify(session)
-                return session
+    sid = await Session.open(live.http, {"temperature": 0.0, "return_logprobs": True})
+    client = live.client(sid, max_retries=2)
+    initial = UserMessage(content="What is 1 plus 1? Answer briefly.")
+    first = await client.generate([initial], {})
+    assert joined_text(first.blocks)
+    generate, attempts = live.gateway.engine.generate, []
 
-            yield SimpleNamespace(
-                server=server,
-                gateway=gateway,
-                http=http,
-                url=url,
-                client=client,
-                collect=collect,
-                verify=verify,
-                thinking=thinking,
-            )
-    finally:
-        for client in clients:
-            await client._client.close()
-        runner.should_exit = True
-        await asyncio.wait_for(task, 10)
-        sock.close()
-        await engine.client.aclose()
-        (tmp_path / "trace.json").write_text(json.dumps(trace))
+    async def transient(ids, *args, **kwargs):
+        attempts.append(list(ids))
+        if len(attempts) <= failures:
+            raise InferenceEngineError("injected transient failure")
+        return await generate(ids, *args, **kwargs)
+
+    monkeypatch.setattr(live.gateway.engine, "generate", transient)
+    history = [initial, first, UserMessage(content="What is 2 plus 2? Answer briefly.")]
+    if failures > 2:
+        with pytest.raises(InternalServerError, match="injected transient failure"):
+            await client.generate(history, {})
+    else:
+        await client.generate(history, {})
+    session = await live.collect(sid)
+    assert len(attempts) == min(failures + 1, 3)
+    assert all(ids == attempts[0] for ids in attempts)
+    assert [t.parent for t in session.turns] == ([None] if failures > 2 else [None, 0])
+    if failures <= 2:
+        assert attempts[-1] == session.rollout(0).token_ids + session.turns[1].prompt.token_ids
 
 
 @pytest.mark.parametrize("live", [False, True], ids=["thinking-off", "thinking-on"], indirect=True)
@@ -231,12 +194,17 @@ async def test_stirrup_parent_continues_after_subagent(live):
 
 
 async def test_stirrup_images_are_refused_by_the_text_model(live):
-    from conftest import image
+    from base64 import b64encode
+    from io import BytesIO
+
     from openai import BadRequestError
+    from PIL import Image
     from stirrup.core.models import ImageContentBlock, UserMessage
 
     sid = await Session.open(live.http)
-    block = ImageContentBlock(data=image(1, 1)["image_url"]["url"].split(",")[1])
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1)).save(buffer, "PNG")
+    block = ImageContentBlock(data=b64encode(buffer.getvalue()).decode("ascii"))
     with pytest.raises(BadRequestError, match="renders no images"):
         await live.client(sid).generate([UserMessage(content=["What is this?", block])], {})
     session = await live.collect(sid)
@@ -256,40 +224,6 @@ async def test_stateful_responses_are_refused_before_generation(live):
     assert response.status_code == 400 and response.json()["error"]["param"] == "previous_response_id"
     session = await live.collect(sid)
     assert not session.turns
-
-
-@pytest.fixture
-def example(live, monkeypatch, tmp_path):
-    spec = importlib.util.spec_from_file_location("stirrup_example", EXAMPLE)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    client, add = module.ChatCompletionsClient, module.add
-    module.add_results = []
-
-    async def tracked_add(params):
-        result = await add(params)
-        module.add_results.append(result.content)
-        return result
-
-    monkeypatch.setattr(module, "add", tracked_add)
-    monkeypatch.setattr(
-        module, "ChatCompletionsClient", lambda **kwargs: client(**kwargs, kwargs={"temperature": 0.0}, max_retries=0)
-    )
-    output = tmp_path / "session.safetensors"
-    argv = [
-        str(EXAMPLE),
-        "--base-url",
-        live.url,
-        "--model",
-        "policy",
-        "--context-window",
-        "4096",
-        "--output",
-        str(output),
-    ]
-    monkeypatch.setattr(sys, "argv", argv)
-    return module, output, argv
 
 
 async def test_stirrup_automatically_compacts(live):
@@ -314,166 +248,3 @@ async def test_stirrup_automatically_compacts(live):
     assert any(isinstance(message, SummaryMessage) for group in history for message in group)
     session = await live.collect(sid)
     assert sum(t.parent is None for t in session.turns) >= 2
-
-
-@pytest.mark.parametrize(
-    "failure", [None, "length", "engine", "turn-limit"], ids=["success", "length", "engine", "turn-limit"]
-)
-async def test_example_saves_recorded_runs(live, example, monkeypatch, failure):
-    from openai import InternalServerError
-    from stirrup import Agent, ToolResult
-    from stirrup.core.exceptions import OutputTokenLimitError
-    from stirrup.tools.finish import SIMPLE_FINISH_TOOL
-
-    module, output, argv = example
-    if failure is None:
-        output.write_bytes(Session(id="previous-output").pack())
-    error = None
-    if failure == "length":
-        argv.extend(["--max-tokens", "1"])
-        error = OutputTokenLimitError
-    elif failure == "engine":
-        generate = live.gateway.engine.generate
-
-        async def keep_running(params):
-            return ToolResult(content="Verify the result in another turn before finishing.", success=False)
-
-        async def fail_after_one(*args, **kwargs):
-            if any(s.turns for s in live.server.sessions.values()):
-                raise InferenceEngineError("injected engine failure")
-            return await generate(*args, **kwargs)
-
-        monkeypatch.setattr(live.gateway.engine, "generate", fail_after_one)
-        monkeypatch.setattr(
-            module,
-            "Agent",
-            lambda **kwargs: Agent(
-                **kwargs, finish_tool=SIMPLE_FINISH_TOOL.model_copy(update={"executor": keep_running})
-            ),
-        )
-        error = InternalServerError
-    elif failure == "turn-limit":
-        monkeypatch.setattr(module, "Agent", lambda **kwargs: Agent(**{**kwargs, "max_turns": 0}))
-        error = RuntimeError
-    if error is None:
-        await module.main()
-    else:
-        with pytest.raises(error) as caught:
-            await module.main()
-        if failure == "engine":
-            assert "injected engine failure" in str(caught.value)
-    session = Session.unpack(output.read_bytes())
-    live.verify(session)
-    assert not live.server.sessions
-    if failure == "length":
-        assert session.turns[-1].generation.finish_reason is FinishReason.LENGTH
-    elif failure == "engine":
-        assert len(session.turns) == 1
-    elif failure == "turn-limit":
-        assert not session.turns
-    else:
-        assert session.id != "previous-output"
-        assert any(call["function"]["name"] == "finish" for call in session.turns[-1].messages[-1]["tool_calls"])
-        assert "5" in module.add_results
-
-
-async def test_example_retains_session_when_saving_fails(live, example, tmp_path):
-    from stirrup.core.exceptions import OutputTokenLimitError
-
-    module, _, argv = example
-    argv[argv.index("--output") + 1] = str(tmp_path)
-    argv.extend(["--max-tokens", "1"])
-    with pytest.raises(RuntimeError, match="no deletion was requested") as error:
-        await module.main()
-    (sid,) = live.server.sessions
-    assert f"{live.url}/sessions/{sid}" in str(error.value)
-    assert isinstance(error.value.__cause__, IsADirectoryError)
-    assert isinstance(error.value.__cause__.__context__, OutputTokenLimitError)
-    session = await live.collect(sid)
-    assert session.turns[-1].generation.finish_reason is FinishReason.LENGTH
-
-
-async def test_example_preserves_previous_output_on_partial_write(live, example, monkeypatch):
-    import errno
-
-    module, output, _ = example
-    previous = Session(id="previous-output").pack()
-    output.write_bytes(previous)
-
-    def disk_full(path, payload):
-        with path.open("wb") as stream:
-            stream.write(payload[:32])
-        raise OSError(errno.ENOSPC, "injected disk full after a partial write")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "write_bytes", disk_full)
-        with pytest.raises(RuntimeError, match="no deletion was requested"):
-            await module.main()
-    assert output.read_bytes() == previous
-    (sid,) = live.server.sessions
-    session = await live.collect(sid)
-    assert session.turns
-
-
-async def test_example_reports_session_when_collection_is_cancelled(live, example, monkeypatch, capsys):
-    module, output, _ = example
-    collecting = asyncio.Event()
-
-    async def stalled(*args, **kwargs):
-        collecting.set()
-        await asyncio.Event().wait()
-
-    with monkeypatch.context() as patch:
-        patch.setattr(httpx2.AsyncClient, "get", stalled)
-        task = asyncio.create_task(module.main())
-        try:
-            await asyncio.wait_for(collecting.wait(), 120)
-        finally:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-    (sid,) = live.server.sessions
-    assert f"{live.url}/sessions/{sid}" in capsys.readouterr().out
-    assert not output.exists()
-    session = await live.collect(sid)
-    assert session.turns
-
-
-async def test_example_retains_session_when_download_is_invalid(live, example, monkeypatch):
-    module, output, _ = example
-
-    def invalid(cls, payload):
-        raise ValueError("injected invalid payload")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Session, "unpack", classmethod(invalid))
-        with pytest.raises(RuntimeError, match="no deletion was requested") as error:
-            await module.main()
-    (sid,) = live.server.sessions
-    assert f"{live.url}/sessions/{sid}" in str(error.value) and not output.exists()
-    await live.collect(sid)
-
-
-async def test_example_keeps_saved_file_when_deletion_fails(live, example, monkeypatch):
-    module, output, _ = example
-
-    async def unavailable(*args, **kwargs):
-        raise httpx2.ConnectError("injected deletion failure")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(httpx2.AsyncClient, "delete", unavailable)
-        with pytest.raises(httpx2.ConnectError, match="injected deletion failure"):
-            await module.main()
-    session = Session.unpack(output.read_bytes())
-    live.verify(session)
-    assert session.id in live.server.sessions
-    await live.collect(session.id)
-
-
-@pytest.mark.parametrize("max_tokens", [0, 4097])
-async def test_example_refuses_invalid_budget_before_opening(live, example, max_tokens):
-    module, _, argv = example
-    argv.extend(["--max-tokens", str(max_tokens)])
-    with pytest.raises(SystemExit) as error:
-        await module.main()
-    assert error.value.code == 2 and not live.server.sessions

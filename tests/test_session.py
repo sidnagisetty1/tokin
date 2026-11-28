@@ -86,6 +86,32 @@ CALLED = {
 
 
 class TestAttach:
+    def test_fragments_preserve_unicode_whitespace(self):
+        text = "e\u0301 👩\u200d💻\n\t中文  "
+        reply = {**CALLED, "content": text}
+        s = Session(turns=[turn([1], [2], [USER, reply])])
+        for cut in range(len(text) + 1):
+            parts = [{"type": "text", "text": part} for part in (text[:cut], text[cut:])]
+            assert s.attach([USER, {**reply, "content": parts}, RESULT], None) == 0
+        assert s.turns[0].messages[-1]["content"] == text
+
+    def test_preserves_distinct_unicode_forms(self):
+        s = Session(turns=[turn([1], [2], [USER, {**CALLED, "content": "e\u0301"}])])
+        echo = {**CALLED, "content": [{"type": "text", "text": "é"}]}
+        assert s.attach([USER, echo, RESULT], None) is None
+
+    def test_preserves_tool_call_order(self):
+        calls = [CALLED["tool_calls"][0], {**CALLED["tool_calls"][0], "id": "c2"}]
+        s = Session(turns=[turn([1], [2], [USER, {**CALLED, "tool_calls": calls}])])
+        echo = {**CALLED, "content": [{"type": "text", "text": "ok"}], "tool_calls": calls[::-1]}
+        assert s.attach([USER, echo, RESULT], None) is None
+
+    def test_scopes_reused_call_ids(self):
+        s = Session(turns=[turn([1], [2], [USER, CALLED]), turn([3], [4], [OTHER, CALLED])])
+        echo = {**CALLED, "content": [{"type": "text", "text": "ok"}]}
+        assert s.attach([USER, echo, RESULT], None) == 0
+        assert s.attach([OTHER, echo, RESULT], None) == 1
+
     @pytest.mark.parametrize("parts", [["ok"], ["o", "k"]])
     def test_matches_equivalent_text_parts(self, parts):
         reply = {**CALLED, "content": [{"type": "text", "text": text} for text in parts]}

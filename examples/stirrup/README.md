@@ -41,14 +41,15 @@ and agent. Run them from the repository root in the example environment:
 
 ```bash
 /tmp/tokin-stirrup/bin/pip install pytest pytest-asyncio pytest-timeout pysocks
-SGLANG_URL=http://localhost:30000 /tmp/tokin-stirrup/bin/python -m pytest tests/integration/test_stirrup.py -m integration -q
+SGLANG_URL=http://localhost:30000 /tmp/tokin-stirrup/bin/python -m pytest tests/integration -m integration -q
 ```
 
-They use Qwen3-0.6B, thinking on and off, and verify the engine's echoed input IDs, sampled output IDs, and per-token
-logprobs against the collected session. They cover continuation, branching, direct and automatic compaction,
-concurrent subagents, parent continuation, and saving failed runs. Engine, download-validation, partial-write and
-deletion failures are injected; the turn-limit cleanup case uses a zero-turn budget.
-Automatic compaction uses a low threshold and a completion tool that requests another turn.
+They use Qwen3-0.6B, thinking on and off, and compare committed input IDs, output IDs, and per-token logprobs with the
+native engine responses. They cover continuation, overlapping branches, SDK retry recovery and exhaustion, direct and automatic compaction,
+concurrent subagents, parent continuation, and saving failed runs. Cancellation before recording checks that a real
+sampled response that was not served is excluded from the saved session. Engine, download-validation, partial-write and
+deletion failures are injected. Automatic compaction uses a low threshold; compaction, parent continuation, and
+turn-limit cases use a completion tool that requests another turn.
 Length-cut and disk-write failures use real generated tokens.
 
 This example uses `ChatCompletionsClient`. Stirrup's Responses client uses stored response IDs for continuation,
